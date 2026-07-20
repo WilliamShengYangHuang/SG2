@@ -1,0 +1,10 @@
+gradio
+imageio[ffmpeg]
+lpips
+matplotlib
+numpy
+Pillow
+torch
+torchvision
+tqdm
+scipy

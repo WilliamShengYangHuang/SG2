@@ -155,6 +155,99 @@ global_latents = {
 # 全域變數 - 訓練狀態追蹤
 current_training_process = None
 current_run_dir = None
+current_training_log_handle = None
+
+
+def _validate_model_loaded():
+    if G is None:
+        return False, "❌ 尚未載入模型，請先到「模型設定」載入模型。"
+    return True, ""
+
+
+def _ease_ratio(t, curve="linear"):
+    t = float(max(0.0, min(1.0, t)))
+    if curve == "ease-in":
+        return t * t
+    if curve == "ease-out":
+        return 1.0 - (1.0 - t) * (1.0 - t)
+    if curve == "ease-in-out":
+        return 0.5 - 0.5 * math.cos(math.pi * t)
+    if curve == "smoothstep":
+        return t * t * (3.0 - 2.0 * t)
+    return t
+
+
+def _mix_schedule(index, total_frames, curve="linear", loop_mode="one-way"):
+    if total_frames <= 1:
+        return 0.0
+    base = index / float(total_frames - 1)
+    if loop_mode == "ping-pong":
+        # 0->1 then 1->0 over one cycle
+        base = 2.0 * base if base <= 0.5 else 2.0 * (1.0 - base)
+    return _ease_ratio(base, curve)
+
+
+def _generate_from_mixed_latent(mix, use_upscale, use_custom_latents, seed_a=0, seed_b=0, truncation=0.7):
+    img_tensor = None
+    if use_custom_latents:
+        if global_latents["latent_a"] is None:
+            return None
+        lat1 = global_latents["latent_a"]
+        lat2 = global_latents["latent_b"] if global_latents["latent_b"] is not None else lat1
+        st = global_latents["space_type"]
+
+        if st == "Z":
+            z_mixed = slerp(mix, lat1, lat2)
+            w_mixed = G.mapping(z_mixed, None)
+            img_tensor = G.synthesis(w_mixed, noise_mode='const')
+        elif st == "W":
+            w_mixed = torch.lerp(lat1, lat2, float(mix))
+            w_plus = w_mixed.unsqueeze(1).repeat(1, G.num_ws, 1)
+            img_tensor = G.synthesis(w_plus, noise_mode='const')
+        else:  # W+
+            w_mixed = torch.lerp(lat1, lat2, float(mix))
+            img_tensor = G.synthesis(w_mixed, noise_mode='const')
+    else:
+        z1 = torch.from_numpy(np.random.RandomState(int(seed_a)).randn(1, G.z_dim)).to(device)
+        z2 = torch.from_numpy(np.random.RandomState(int(seed_b)).randn(1, G.z_dim)).to(device)
+        w1 = G.mapping(z1, None, truncation_psi=float(truncation))
+        w2 = G.mapping(z2, None, truncation_psi=float(truncation))
+        w_mixed = torch.lerp(w1, w2, float(mix))
+        img_tensor = G.synthesis(w_mixed, noise_mode='const')
+
+    if use_upscale:
+        img_tensor = upscale_image(img_tensor, scale=4)
+    return tensor_to_pil(img_tensor)
+
+
+def generate_seed_explorer(seed_base, seed_stride, sample_count, truncation, use_upscale, progress=gr.Progress()):
+    ok, msg = _validate_model_loaded()
+    if not ok:
+        return [], msg
+
+    seed_base = int(seed_base)
+    seed_stride = max(1, int(seed_stride))
+    sample_count = max(1, int(sample_count))
+    gallery_items = []
+
+    with torch.no_grad():
+        for i in range(sample_count):
+            progress(i / sample_count, desc=f"探索 latent seed {i + 1}/{sample_count}")
+            seed_val = seed_base + i * seed_stride
+            z = torch.from_numpy(np.random.RandomState(seed_val).randn(1, G.z_dim)).to(device)
+            w = G.mapping(z, None, truncation_psi=float(truncation))
+            img_tensor = G.synthesis(w, noise_mode='const')
+            if use_upscale:
+                img_tensor = upscale_image(img_tensor, scale=4)
+            gallery_items.append((tensor_to_pil(img_tensor), f"seed={seed_val}"))
+
+    return gallery_items, f"✅ 已產生 {len(gallery_items)} 張 latent 探索圖。"
+
+
+def randomize_seed_pair():
+    a = int(np.random.randint(0, 10001))
+    b = int(np.random.randint(0, 10001))
+    return a, b
 
 # ==========================================
 # 5. 訓練與數據集處理模組 (拖拽 / 上傳 ZIP / 本地路徑 + 裁切)
@@ -288,7 +381,7 @@ def start_training(dataset_zip, resume_pkl, kimg, batch_size):
     不再用 readline() 卡住 Gradio 的請求執行緒；
     改成偵測新建立的 run 資料夾，並把路徑記錄下來供「訓練監控」分頁讀取 stats.jsonl。
     """
-    global current_training_process, current_run_dir
+    global current_training_process, current_run_dir, current_training_log_handle
 
     dataset_zip = dataset_zip if os.path.isabs(dataset_zip) else _base_path(dataset_zip)
     if not os.path.exists(dataset_zip):
@@ -321,8 +414,10 @@ def start_training(dataset_zip, resume_pkl, kimg, batch_size):
     print(f"🚀 執行命令: {' '.join(cmd)}")
 
     log_path = os.path.join(outdir, "train_launch.log")
-    log_file = open(log_path, "w")
-    current_training_process = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT, text=True)
+    if current_training_log_handle is not None and not current_training_log_handle.closed:
+        current_training_log_handle.close()
+    current_training_log_handle = open(log_path, "w")
+    current_training_process = subprocess.Popen(cmd, stdout=current_training_log_handle, stderr=subprocess.STDOUT, text=True)
 
     # 等待新的 run 資料夾出現 (最多等 60 秒，StyleGAN 初始化可能較久)
     run_dir = None
@@ -349,9 +444,12 @@ def start_training(dataset_zip, resume_pkl, kimg, batch_size):
 
 
 def stop_training():
-    global current_training_process
+    global current_training_process, current_training_log_handle
     if current_training_process is not None and current_training_process.poll() is None:
         current_training_process.terminate()
+        if current_training_log_handle is not None and not current_training_log_handle.closed:
+            current_training_log_handle.close()
+        current_training_process = None
         return "⏹️ 已送出停止訓練信號 (程序可能需要幾秒鐘才會完全結束)。"
     return "⚠️ 目前沒有正在執行的訓練程序。"
 
@@ -452,10 +550,15 @@ def upscale_image(img_tensor, scale=4):
     return F.interpolate(img_tensor, scale_factor=scale, mode='bicubic', align_corners=False)
 
 def slerp(val, low, high):
+    if not torch.is_tensor(val):
+        val = torch.tensor(float(val), device=low.device, dtype=low.dtype)
+    val = val.to(device=low.device, dtype=low.dtype)
     low_norm = low / torch.norm(low, dim=1, keepdim=True)
     high_norm = high / torch.norm(high, dim=1, keepdim=True)
-    omega = torch.acos((low_norm * high_norm).sum(1))
+    dot = (low_norm * high_norm).sum(1).clamp(-1.0 + 1e-7, 1.0 - 1e-7)
+    omega = torch.acos(dot)
     so = torch.sin(omega)
+    so = torch.where(so.abs() < 1e-7, torch.ones_like(so), so)
     res = (torch.sin((1.0 - val) * omega) / so).unsqueeze(1) * low + (torch.sin(val * omega) / so).unsqueeze(1) * high
     return res
 
@@ -601,63 +704,43 @@ def download_recon_b():
 
 def generate_image_wrapper(mix, use_upscale, use_custom_latents, seed_a=0, seed_b=0, truncation=0.7):
     try:
+        ok, _ = _validate_model_loaded()
+        if not ok:
+            return None
         with torch.no_grad():
-            img_tensor = None
-            if use_custom_latents:
-                if global_latents["latent_a"] is None: return None
-                lat1 = global_latents["latent_a"]
-                lat2 = global_latents["latent_b"] if global_latents["latent_b"] is not None else lat1
-                st = global_latents["space_type"]
-
-                if st == "Z":
-                    z_mixed = slerp(mix, lat1, lat2)
-                    w_mixed = G.mapping(z_mixed, None)
-                    img_tensor = G.synthesis(w_mixed, noise_mode='const')
-                elif st == "W":
-                    w_mixed = torch.lerp(lat1, lat2, mix)
-                    w_plus = w_mixed.unsqueeze(1).repeat(1, G.num_ws, 1)
-                    img_tensor = G.synthesis(w_plus, noise_mode='const')
-                else:  # W+
-                    w_mixed = torch.lerp(lat1, lat2, mix)
-                    img_tensor = G.synthesis(w_mixed, noise_mode='const')
-            else:
-                z1 = torch.from_numpy(np.random.RandomState(int(seed_a)).randn(1, G.z_dim)).to(device)
-                z2 = torch.from_numpy(np.random.RandomState(int(seed_b)).randn(1, G.z_dim)).to(device)
-                w1 = G.mapping(z1, None, truncation_psi=truncation)
-                w2 = G.mapping(z2, None, truncation_psi=truncation)
-                w_mixed = torch.lerp(w1, w2, mix)
-                img_tensor = G.synthesis(w_mixed, noise_mode='const')
-
-            if use_upscale: img_tensor = upscale_image(img_tensor, scale=4)
-            return tensor_to_pil(img_tensor)
+            return _generate_from_mixed_latent(mix, use_upscale, use_custom_latents, seed_a, seed_b, truncation)
     except Exception as e:
         print(e)
         return None
 
-def generate_latent_walk_frames(num_frames, use_upscale, use_custom_latents, seed_a=0, seed_b=0, truncation=0.7,
+def generate_latent_walk_frames(num_frames, use_upscale, use_custom_latents, curve, loop_mode, seed_a=0, seed_b=0, truncation=0.7,
                                  progress=gr.Progress()):
     """
     產生一系列 Image A -> Image B 的插值靜態圖 (latent walk)，回傳給 Gallery 顯示。
     使用者可以直接下載其中任何一張，或用來拼接動畫。
     """
-    if G is None:
+    ok, msg = _validate_model_loaded()
+    if not ok:
         return []
     num_frames = max(2, int(num_frames))
     frames = []
     for i in range(num_frames):
         progress(i / num_frames, desc=f"產生第 {i + 1}/{num_frames} 張插值圖片...")
-        t = i / (num_frames - 1)
+        t = _mix_schedule(i, num_frames, curve=curve, loop_mode=loop_mode)
         img = generate_image_wrapper(t, use_upscale, use_custom_latents, seed_a, seed_b, truncation)
         if img is not None:
             frames.append(img)
     return frames
 
-def generate_video_wrapper(duration, fps, use_upscale, use_custom_latents, seed_a=0, seed_b=0, truncation=0.7, progress=gr.Progress()):
+def generate_video_wrapper(duration, fps, use_upscale, use_custom_latents, curve, loop_mode, seed_a=0, seed_b=0, truncation=0.7, progress=gr.Progress()):
     output_path = _base_path("morph_auto.mp4")
-    total_frames = int(duration * fps)
+    total_frames = max(2, int(float(duration) * float(fps)))
     batch_size = 4
 
     try:
+        ok, _ = _validate_model_loaded()
+        if not ok:
+            return None
         with torch.no_grad():
             lat1, lat2 = None, None
             st = "W+"
@@ -676,7 +759,8 @@ def generate_video_wrapper(duration, fps, use_upscale, use_custom_latents, seed_
             for i in range(0, total_frames, batch_size):
                 progress(i / total_frames, desc=f"渲染中 {i}/{total_frames}")
                 current_batch_size = min(batch_size, total_frames - i)
-                t_ratio = torch.linspace(i / total_frames, (i + current_batch_size - 1) / total_frames, current_batch_size).to(device)
+                t_values = [_mix_schedule(i + j, total_frames, curve=curve, loop_mode=loop_mode) for j in range(current_batch_size)]
+                t_ratio = torch.tensor(t_values, device=device, dtype=torch.float32)
 
                 img_batch = None
                 if st == "Z":
@@ -725,22 +809,52 @@ def generate_video_wrapper(duration, fps, use_upscale, use_custom_latents, seed_
 # 7. 介面設定
 # ==========================================
 custom_css = """
-#btn_proj { background-color: #4682B4 !important; color: white !important; font-weight: bold; height: 60px; }
-#btn_vid { background-color: #2E8B57 !important; color: white !important; margin-top: 10px; font-weight: bold; }
-#btn_walk { background-color: #8A2BE2 !important; color: white !important; margin-top: 10px; font-weight: bold; }
-#btn_dl { background-color: #6c757d !important; color: white !important; font-size: 0.9em; margin-top: 5px;}
-#btn_swap { background-color: #FF8C00 !important; color: white !important; font-weight: bold; margin-top: 5px; border: 2px dashed white;}
-#btn_load { background-color: #6A5ACD !important; color: white !important; font-weight: bold; }
-#btn_load_local { background-color: #483D8B !important; color: white !important; font-weight: bold; }
-#btn_process { background-color: #20B2AA !important; color: white !important; }
-#btn_train { background-color: #DC143C !important; color: white !important; font-weight: bold; }
-#btn_stop { background-color: #808080 !important; color: white !important; }
-#btn_refresh { background-color: #4169E1 !important; color: white !important; }
-#btn_load_snap { background-color: #228B22 !important; color: white !important; font-weight: bold; }
+:root {
+    --bg1: #f7f2ea;
+    --bg2: #efe5d8;
+    --ink: #1f2933;
+    --muted: #52606d;
+    --line: #d9cbb8;
+    --card: rgba(255, 255, 255, 0.72);
+    --shadow: 0 12px 24px rgba(96, 78, 52, 0.12);
+}
+
+.gradio-container {
+    background: radial-gradient(circle at 10% 0%, var(--bg2), var(--bg1) 42%, #fbf8f3 100%);
+    color: var(--ink);
+    font-family: "Poppins", "Noto Sans TC", "Segoe UI", sans-serif;
+}
+
+.gr-block, .gr-panel {
+    border: 1px solid var(--line) !important;
+    border-radius: 16px !important;
+    background: var(--card) !important;
+    box-shadow: var(--shadow) !important;
+}
+
+.gr-markdown p {
+    color: var(--muted);
+}
+
+#btn_proj { background: linear-gradient(135deg, #1d718b, #0b4f64) !important; color: white !important; font-weight: 700; height: 54px; }
+#btn_vid { background: linear-gradient(135deg, #1b8b60, #0d6b47) !important; color: white !important; margin-top: 10px; font-weight: 700; }
+#btn_walk { background: linear-gradient(135deg, #c26415, #8f480f) !important; color: white !important; margin-top: 10px; font-weight: 700; }
+#btn_explore { background: linear-gradient(135deg, #b14e2f, #7d3019) !important; color: white !important; margin-top: 10px; font-weight: 700; }
+#btn_rand_seed { background-color: #f0c86d !important; color: #3d2a0f !important; font-weight: 700; }
+#btn_dl { background-color: #6c757d !important; color: white !important; font-size: 0.9em; margin-top: 5px; }
+#btn_swap { background-color: #f08b37 !important; color: white !important; font-weight: 700; margin-top: 5px; border: 2px dashed rgba(255,255,255,0.8); }
+#btn_load { background-color: #315d7a !important; color: white !important; font-weight: 700; }
+#btn_load_local { background-color: #2c4f66 !important; color: white !important; font-weight: 700; }
+#btn_process { background-color: #2f8b8a !important; color: white !important; }
+#btn_train { background-color: #a73333 !important; color: white !important; font-weight: 700; }
+#btn_stop { background-color: #707070 !important; color: white !important; }
+#btn_refresh { background-color: #386bb1 !important; color: white !important; }
+#btn_load_snap { background-color: #2f6f36 !important; color: white !important; font-weight: 700; }
 """
 
 with gr.Blocks(css=custom_css, title="StyleGAN2 Flagship Ultimate") as demo:
     gr.Markdown("## ⛪ StyleGAN2 旗艦整合版 (Perfect Loop + Training + Loss 監控 + Latent Walk)")
+    gr.Markdown("### 教學與創作模式：先做反推，再做插值探索，再生成影片。內建 queue、背景訓練與 snapshot 快速回載。")
 
     with gr.Tabs():
         # Tab 1: 生成與編輯
@@ -773,12 +887,29 @@ with gr.Blocks(css=custom_css, title="StyleGAN2 Flagship Ultimate") as demo:
                         with gr.TabItem("🔢 數字種子", id="tab_seed_id") as tab_seed:
                             s_a = gr.Slider(0, 10000, value=100, step=1, label="Seed A")
                             s_b = gr.Slider(0, 10000, value=200, step=1, label="Seed B")
+                            truncation = gr.Slider(0.1, 1.0, value=0.7, step=0.05, label="Truncation ψ")
+                            btn_rand_seed = gr.Button("🎲 隨機種子組合", elem_id="btn_rand_seed")
 
                     gr.Markdown("---")
                     use_custom = gr.Checkbox(label="✅ 使用反推結果進行混合", value=True)
                     use_upscale = gr.Checkbox(label="✨ 啟用 4x 超解析度", value=True)
 
                     mix = gr.Slider(0, 1, 0, label="Mix 進度 (A → B)")
+                    interp_curve = gr.Radio(
+                        ["linear", "ease-in", "ease-out", "ease-in-out", "smoothstep"],
+                        value="smoothstep",
+                        label="插值節奏"
+                    )
+                    loop_mode = gr.Radio(["one-way", "ping-pong"], value="one-way", label="插值路徑")
+
+                    gr.Markdown("### 🧭 Latent Space Explorer (Seed 探索)")
+                    with gr.Row():
+                        explorer_seed_base = gr.Number(value=100, label="起始 Seed")
+                        explorer_seed_stride = gr.Number(value=11, label="Seed 間距")
+                        explorer_samples = gr.Slider(4, 24, value=12, step=1, label="探索張數")
+                    btn_explore = gr.Button("🔎 生成 Seed 探索圖集", elem_id="btn_explore")
+                    explorer_status = gr.Textbox(label="探索狀態", value="等待探索...", interactive=False)
+                    out_explorer_gallery = gr.Gallery(label="Latent Explorer", columns=6, height=280)
 
                     gr.Markdown("### 🎞️ Latent Walk (A → B 插值)")
                     with gr.Row():
@@ -880,9 +1011,9 @@ with gr.Blocks(css=custom_css, title="StyleGAN2 Flagship Ultimate") as demo:
 
     # === 事件綁定 ===
 
-    inputs_gen = [mix, use_upscale, use_custom, s_a, s_b]
-    inputs_vid = [duration, fps, use_upscale, use_custom, s_a, s_b]
-    inputs_walk = [walk_frames, use_upscale, use_custom, s_a, s_b]
+    inputs_gen = [mix, use_upscale, use_custom, s_a, s_b, truncation]
+    inputs_vid = [duration, fps, use_upscale, use_custom, interp_curve, loop_mode, s_a, s_b, truncation]
+    inputs_walk = [walk_frames, use_upscale, use_custom, interp_curve, loop_mode, s_a, s_b, truncation]
 
     # 反推 (含 Noise Reset)
     btn_proj.click(run_projection, inputs=[upload_a, upload_b, space_choice, lock_a, proj_steps],
@@ -901,6 +1032,12 @@ with gr.Blocks(css=custom_css, title="StyleGAN2 Flagship Ultimate") as demo:
     mix.change(generate_image_wrapper, inputs_gen, out_mix_preview)
     btn_vid.click(generate_video_wrapper, inputs_vid, out_vid)
     btn_walk.click(generate_latent_walk_frames, inputs_walk, out_walk_gallery)
+    btn_explore.click(
+        generate_seed_explorer,
+        inputs=[explorer_seed_base, explorer_seed_stride, explorer_samples, truncation, use_upscale],
+        outputs=[out_explorer_gallery, explorer_status]
+    )
+    btn_rand_seed.click(randomize_seed_pair, outputs=[s_a, s_b])
 
     # 模型載入
     btn_load.click(load_model, inputs=[model_path_input], outputs=[load_status])

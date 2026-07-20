@@ -1,0 +1,40 @@
+# Python cache and build artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local training/runtime outputs
+custom_dataset.zip
+uploaded_dataset_extracted/
+training_runs/
+reconstruction_a.png
+reconstruction_b.png
+morph_auto.mp4
+
+# Model and large local assets
+*.pkl
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.npz
+
+# External source checkout
+stylegan3/
+
+# Logs
+*.log
